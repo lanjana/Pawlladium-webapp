@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pawlladium collar log</title>
+<!-- Collar activity log over Web Bluetooth (docs/ble_interface.md). iPhone: open in Bluefy, not Safari. -->
+<style>
+  :root { color-scheme: light dark; --line: #8884; }
+  body { margin: 0; font: 15px/1.4 -apple-system, system-ui, sans-serif; }
+  header { position: sticky; top: 0; padding: 12px 12px 8px; padding-top: max(12px, env(safe-area-inset-top));
+           background: Canvas; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  #state { font-size: 13px; opacity: .75; margin-bottom: 8px; }
+  #now { font-size: 14px; margin-bottom: 8px; }
+  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: ButtonFace; color: ButtonText; }
+  #connect { background: #1a73e8; color: #fff; border: 0; }
+  ol { list-style: none; margin: 0; padding: 0 12px 40px; }
+  li { display: flex; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+  time { font-variant-numeric: tabular-nums; opacity: .6; white-space: nowrap; }
+  li.alert { color: #d93025; font-weight: 600; }
+  li.sys { opacity: .6; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Pawlladium collar</h1>
+  <div id="state">Not connected</div>
+  <div id="now"></div>
+  <button id="connect">Connect</button>
+  <button id="clear">Clear log</button>
+</header>
+<ol id="log"></ol>
+<script>
+const uuid = n => `67b037c${n}-0b5d-454d-88a3-aba09cdba8da`;
+const SERVICE = uuid(0), STATUS = uuid(2), ALERT = uuid(3), VERT = uuid(4);
+
+const CHARGE = { 0: 'on battery', 1: 'charging', 2: 'full', 3: 'on charger, not charging', 255: 'charger unknown' };
+const MODE = ['none', 'active', 'rest', 'ride', 'stirring'];
+const KIND = ['fall', 'accident', 'heat', 'cold'];
+const ZONE = ['comfortable', 'caution', 'high', 'danger'];
+const VTYPE = { 1: 'stairs up', 2: 'stairs down', 5: 'jump up', 6: 'jump down', 7: 'drop', 11: 'lay down', 12: 'got up', 16: 'jump apex' };
+
+const $ = id => document.getElementById(id);
+const KEY = 'pawl-log';
+let rows = JSON.parse(localStorage.getItem(KEY) || '[]');
+let device = null, last = null, alertsSeen = new Set(), vertSeen = new Set();
+
+function render() {
+  $('log').innerHTML = rows.slice().reverse().map(r =>
+    `<li class="${r.c || ''}"><time>${new Date(r.t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time><span>${r.m}</span></li>`).join('');
+}
+function log(m, c) {
+  rows.push({ t: Date.now(), m, c });
+  if (rows.length > 2000) rows = rows.slice(-2000);
+  localStorage.setItem(KEY, JSON.stringify(rows));
+  render();
+}
+const state = s => $('state').textContent = s;
+
+function decodeStatus(v) {
+  if (v.byteLength !== 8 || v.getUint8(0) !== 1) return null; // also the empty read before the first status
+  const f = v.getUint8(4), b = v.getUint8(5);
+  return { worn: v.getUint8(1) === 1, charge: v.getUint8(2), mode: v.getUint8(3),
+           vitals: !!(f & 1), mic: !!(f & 2), hot: !!(f & 4), alertOpen: !!(f & 8), battery: b === 255 ? null : b };
+}
+function onStatus(v) {
+  const s = decodeStatus(v);
+  if (!s) return;
+  const p = last || {};
+  const out = [];
+  if (s.worn !== p.worn) out.push(s.worn ? 'collar put on' : 'collar not worn');
+  if (s.mode !== p.mode) out.push(`activity: ${MODE[s.mode] ?? s.mode}`);
+  if (s.charge !== p.charge) out.push(CHARGE[s.charge] ?? `charge ${s.charge}`);
+  if (s.battery !== p.battery) out.push(`battery ${s.battery ?? '?'}%`);
+  if (s.vitals !== p.vitals) out.push(s.vitals ? 'sleep vitals capture started' : 'sleep vitals capture ended');
+  if (s.mic !== p.mic) out.push(s.mic ? 'microphone on' : 'microphone off');
+  if (s.hot !== p.hot) out.push(s.hot ? 'heat/cold zone high' : 'heat/cold zone back to normal');
+  if (s.alertOpen !== p.alertOpen && last) out.push(s.alertOpen ? 'alert open' : 'alerts cleared');
+  last = s;
+  $('now').textContent = `${s.worn ? 'Worn' : 'Not worn'} · ${MODE[s.mode] ?? s.mode} · ${CHARGE[s.charge] ?? ''} · battery ${s.battery ?? '?'}%`;
+  if (out.length) log(out.join(', '));
+}
+function onAlert(v) {
+  if (v.byteLength !== 8 || v.getUint8(0) !== 1) return;
+  const kind = v.getUint8(2), zone = v.getUint8(3), up = v.getUint32(4, true);
+  const key = `${kind}:${up}`;
+  if (alertsSeen.has(key)) return; // the collar resends open alerts on each subscribe
+  alertsSeen.add(key);
+  log(`ALERT ${KIND[kind] ?? kind}${v.getUint8(1) === 1 ? ' (' + (ZONE[zone] ?? zone) + ')' : ''}, ${up} s after collar boot`, 'alert');
+}
+function onVert(v) {
+  if (v.byteLength !== 12) return;
+  const t = v.getUint32(0, true), type = v.getUint8(4), dh = v.getInt16(6, true), dur = v.getUint16(8, true) / 10;
+  const key = `${t}:${type}`;
+  if (vertSeen.has(key)) return;
+  vertSeen.add(key);
+  log(`${VTYPE[type] ?? 'vertical event ' + type}${dh ? `, ${dh > 0 ? '+' : ''}${dh} cm` : ''}${dur ? `, ${dur} s` : ''}`);
+}
+
+async function open() {
+  state('Connecting… (first time: collar on its charger, accept the pairing question)');
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(SERVICE);
+  const status = await svc.getCharacteristic(STATUS);
+  const alert = await svc.getCharacteristic(ALERT);
+  // Assigned, not added: a reconnect must not stack listeners. Set before notifications start (resend follows at once).
+  status.oncharacteristicvaluechanged = e => onStatus(e.target.value);
+  alert.oncharacteristicvaluechanged = e => onAlert(e.target.value);
+  await status.startNotifications();
+  await alert.startNotifications();
+  try {
+    const vert = await svc.getCharacteristic(VERT);
+    vert.oncharacteristicvaluechanged = e => onVert(e.target.value);
+    await vert.startNotifications();
+  } catch (e) { log('vertical events not available: ' + e.message, 'sys'); }
+  onStatus(await status.readValue());
+  state(`Connected to ${device.name || 'collar'}`);
+  log('connected', 'sys');
+}
+
+let retrying = false; // one retry loop at a time
+async function reconnect() {
+  if (retrying) return;
+  retrying = true;
+  for (let wait = 2000; device; wait = Math.min(wait * 2, 30000)) {
+    try { await open(); break; }
+    catch (e) { state(`Reconnect failed (${e.message}), retrying in ${wait / 1000} s`); }
+    await new Promise(r => setTimeout(r, wait));
+  }
+  retrying = false;
+}
+
+$('connect').onclick = async () => {
+  if (!navigator.bluetooth) {
+    alert('This browser has no Web Bluetooth. On iPhone open this page in Bluefy (App Store), not Safari.');
+    return;
+  }
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    device.ongattserverdisconnected = () => { last = null; state('Disconnected, reconnecting…'); log('disconnected', 'sys'); reconnect(); };
+    navigator.wakeLock?.request('screen').catch(() => {}); // the link drops when the phone sleeps
+    await open();
+  } catch (e) {
+    state('Not connected: ' + e.message);
+    if (device) reconnect();
+  }
+};
+$('clear').onclick = () => { if (confirm('Clear the whole log?')) { rows = []; localStorage.removeItem(KEY); render(); } };
+render();
+</script>
+</body>
+</html>
