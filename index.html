@@ -4,22 +4,23 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Pawlladium collar log</title>
-<!-- Collar activity log over Web Bluetooth (docs/ble_interface.md). iPhone: open in Bluefy, not Safari. -->
+<!-- Collar activity log over Web Bluetooth (collar repo: docs/ble_interface.md, section 6c). iPhone: open in Bluefy, not Safari. -->
 <style>
   :root { color-scheme: light dark; --line: #8884; }
   body { margin: 0; font: 15px/1.4 -apple-system, system-ui, sans-serif; }
   header { position: sticky; top: 0; padding: 12px 12px 8px; padding-top: max(12px, env(safe-area-inset-top));
            background: Canvas; border-bottom: 1px solid var(--line); }
   h1 { font-size: 18px; margin: 0 0 6px; }
-  #state { font-size: 13px; opacity: .75; margin-bottom: 8px; }
-  #now { font-size: 14px; margin-bottom: 8px; }
+  #state { font-size: 13px; opacity: .75; margin-bottom: 6px; }
+  #now, #latest { font-size: 14px; margin-bottom: 6px; }
   button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: ButtonFace; color: ButtonText; }
   #connect { background: #1a73e8; color: #fff; border: 0; }
   ol { list-style: none; margin: 0; padding: 0 12px 40px; }
   li { display: flex; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line); }
-  time { font-variant-numeric: tabular-nums; opacity: .6; white-space: nowrap; }
+  time { font-variant-numeric: tabular-nums; opacity: .6; white-space: nowrap; min-width: 8.5em; }
   li.alert { color: #d93025; font-weight: 600; }
-  li.sys { opacity: .6; }
+  li.sys { opacity: .55; }
+  #more { padding: 10px 12px; opacity: .6; font-size: 13px; }
 </style>
 </head>
 <body>
@@ -27,99 +28,182 @@
   <h1>Pawlladium collar</h1>
   <div id="state">Not connected</div>
   <div id="now"></div>
+  <div id="latest"></div>
   <button id="connect">Connect</button>
   <button id="clear">Clear log</button>
 </header>
 <ol id="log"></ol>
+<div id="more"></div>
 <script>
 const uuid = n => `67b037c${n}-0b5d-454d-88a3-aba09cdba8da`;
-const SERVICE = uuid(0), STATUS = uuid(2), ALERT = uuid(3), VERT = uuid(4);
+const SERVICE = uuid(0), COMMAND = uuid(1), STATUS = uuid(2), LOG = uuid(6);
+const SHOW = 500, KEEP = 20000, UNSTORED = 0xFFFFFFFF;
 
-const CHARGE = { 0: 'on battery', 1: 'charging', 2: 'full', 3: 'on charger, not charging', 255: 'charger unknown' };
+const CHARGE = { 0: 'on battery', 1: 'charging', 2: 'charged (full)', 3: 'on charger, not charging', 255: 'charger unknown' };
 const MODE = ['none', 'active', 'rest', 'ride', 'stirring'];
-const KIND = ['fall', 'accident', 'heat', 'cold'];
+const ACT = ['resting', 'accident', 'drinking', 'fall', 'galloping', 'riding', 'shaking', 'sniffing', 'trotting', 'walking'];
+const SOUND = ['siren', 'bark', 'breathing', 'chewing', 'door', 'drinking', 'glass breaking', 'growl', 'grunt', 'human voice',
+               'moan/whine', 'rain', 'shake', 'sneezing', 'snoring', 'wind/thunderstorm'];
+const WEAR_WHY = ['boot', 'charger', 'no motion', 'motion', 'restored after a crash'];
+const VSTAT = ['good', 'fair', 'rejected'];
+const BSTAT = ['good', 'fair', 'irregular', 'rejected'];
+const BWHY = ['', 'no rhythm', 'panting'];
+const GAIT = ['walk', 'trot', 'gallop'];
 const ZONE = ['comfortable', 'caution', 'high', 'danger'];
+const KIND = ['fall', 'accident', 'heat', 'cold'];
+const STIR = ['', 'back to rest', 'became active', 'riding', 'timed out'];
+const MIC_WHY = ['capture', 'snore check', 'sleep window', 'loud sound', 'done', 'new command', 'error'];
 const VTYPE = { 1: 'stairs up', 2: 'stairs down', 5: 'jump up', 6: 'jump down', 7: 'drop', 11: 'lay down', 12: 'got up', 16: 'jump apex' };
+const NONE = -32768;
 
 const $ = id => document.getElementById(id);
-const KEY = 'pawl-log';
-let rows = JSON.parse(localStorage.getItem(KEY) || '[]');
-let device = null, last = null, alertsSeen = new Set(), vertSeen = new Set();
+const store = JSON.parse(localStorage.getItem('pawl-log2') || '{"epoch":0,"next":0,"recs":[]}');
+let recs = new Map(store.recs.map(r => [r.k, r]));
+let device = null, command = null, last = null;
 
-function render() {
-  $('log').innerHTML = rows.slice().reverse().map(r =>
-    `<li class="${r.c || ''}"><time>${new Date(r.t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time><span>${r.m}</span></li>`).join('');
-}
-function log(m, c) {
-  rows.push({ t: Date.now(), m, c });
-  if (rows.length > 2000) rows = rows.slice(-2000);
-  localStorage.setItem(KEY, JSON.stringify(rows));
-  render();
+function save() {
+  let all = [...recs.values()];
+  if (all.length > KEEP) { all = sorted().slice(-KEEP); recs = new Map(all.map(r => [r.k, r])); }
+  localStorage.setItem('pawl-log2', JSON.stringify({ epoch: store.epoch, next: store.next, recs: all }));
 }
 const state = s => $('state').textContent = s;
+const fmt = (v, d = 1) => v === NONE ? '?' : (v / 10).toFixed(d);
+const pct = p => Math.round(p * 100 / 256) + '%';
+const dur = s => s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
 
-function decodeStatus(v) {
-  if (v.byteLength !== 8 || v.getUint8(0) !== 1) return null; // also the empty read before the first status
-  const f = v.getUint8(4), b = v.getUint8(5);
-  return { worn: v.getUint8(1) === 1, charge: v.getUint8(2), mode: v.getUint8(3),
-           vitals: !!(f & 1), mic: !!(f & 2), hot: !!(f & 4), alertOpen: !!(f & 8), battery: b === 255 ? null : b };
+function text(r) {
+  const { ty, a, b, c } = r;
+  switch (ty) {
+    case 1: return [`collar started (boot ${r.boot})`, 'sys'];
+    case 2: return ['phone clock synced', 'sys'];
+    case 3: return [`collar ${a ? 'put on' : 'taken off'} (${WEAR_WHY[b] ?? b})`];
+    case 4: return [`mode: ${MODE[a] ?? a} (was ${MODE[b] ?? b})`];
+    case 5: return [CHARGE[a] ?? `charge ${a}`];
+    case 6: return [`battery ${a === 255 ? '?' : a}%`];
+    case 7: return [`activity: ${ACT[a] ?? a} (${pct(b)})`];
+    case 8: return [`sound: ${SOUND[a] ?? a} (${pct(b)})`];
+    case 9: return [`vitals: heart ${fmt(b, 0)} bpm (${VSTAT[a & 15] ?? '?'}), breathing ${fmt(c)}/min (${VSTAT[a >> 4] ?? '?'})`];
+    case 10: return [`breathing, all sensors: ${fmt(b)}/min (${BSTAT[a] ?? a}${BWHY[c] ? ', ' + BWHY[c] : ''})`];
+    case 11: return [`gait: ${GAIT[a] ?? a}, cadence ${fmt(b, 0)} steps/min, stride regularity ${c === NONE ? '?' : (c / 1000).toFixed(2)}`];
+    case 12: return [`temperature ${fmt(b)} °C, humidity ${fmt(c, 0)}%, heat ${ZONE[a & 15]}, cold ${ZONE[a >> 4]}`];
+    case 13: return a === 1 ? ['sleep started'] : a === 2 ? [`sleep ended: ${b} wakes, ${dur(c)}`] : [`stirred for ${dur(c)}, ${STIR[b] ?? b}`];
+    case 14: return [`ALERT ${KIND[a] ?? a}${a >= 2 ? ' (' + (ZONE[b] ?? b) + ')' : ''}`, 'alert'];
+    case 15: return [`${VTYPE[a] ?? 'vertical event ' + a}${b ? `, ${b > 0 ? '+' : ''}${b} cm` : ''}${c ? `, ${c / 10} s` : ''}`];
+    case 16: return [`microphone ${a ? 'on' : 'off'} (${MIC_WHY[b] ?? b})`, 'sys'];
+    case 17: return [`sleep vitals window ${a ? 'started' : 'ended'}`];
+    case 18: return [`phone ${a ? 'connected' : 'disconnected'}`, 'sys'];
+    default: return [`record type ${ty}: ${a} ${b} ${c}`, 'sys'];
+  }
 }
+
+// Wall time: the phone-clock records (type 2) of the same boot give unix = timeS + offset.
+function anchors() {
+  const m = new Map();
+  for (const r of recs.values()) {
+    if (r.ty !== 2) continue;
+    const key = `${r.e}:${r.boot}`, unix = ((r.c & 0xFFFF) * 65536) + (r.b & 0xFFFF);
+    (m.get(key) || m.set(key, []).get(key)).push({ t: r.t, off: unix - r.t });
+  }
+  return m;
+}
+function when(r, an) {
+  const list = an.get(`${r.e}:${r.boot}`);
+  if (!list) return { label: `boot ${r.boot} +${dur(r.t)}`, ms: null };
+  const near = list.reduce((x, y) => Math.abs(y.t - r.t) < Math.abs(x.t - r.t) ? y : x); // nearest sync: least drift
+  const d = new Date((r.t + near.off) * 1000);
+  return { label: d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }), ms: d };
+}
+const sorted = () => [...recs.values()].sort((x, y) => x.e - y.e || x.boot - y.boot || x.t - y.t || x.seq - y.seq);
+
+function render() {
+  const an = anchors(), all = sorted(), shown = all.slice(-SHOW).reverse();
+  $('log').innerHTML = shown.map(r => {
+    const [m, c] = text(r), w = when(r, an);
+    return `<li class="${c || ''}"><time>${w.label}</time><span>${m}</span></li>`;
+  }).join('');
+  $('more').textContent = all.length > SHOW ? `Showing the newest ${SHOW} of ${all.length} events.` : '';
+  const lastOf = ty => all.findLast(r => r.ty === ty);
+  const act = lastOf(7), snd = lastOf(8), vit = lastOf(9);
+  $('latest').textContent = [act && `Activity: ${ACT[act.a]} (${when(act, an).label})`, snd && `Sound: ${SOUND[snd.a]} (${when(snd, an).label})`,
+                             vit && `Heart ${fmt(vit.b, 0)} bpm, breathing ${fmt(vit.c)}/min`].filter(Boolean).join(' · ');
+}
+let renderPending = false;
+const scheduleRender = () => { if (!renderPending) { renderPending = true; setTimeout(() => { renderPending = false; save(); render(); }, 300); } };
+
+// ---- sync: SyncLog replays 8 stored records at a time, marked with bit 7 of the type ----
+let sync = null; // { from, got, first, timer }
+function requestSync(from) {
+  clearTimeout(sync?.timer);
+  sync = { from, got: 0, first: true, timer: setTimeout(endSync, 2500) };
+  send(cmd(8, from)).catch(() => endSync());
+}
+function endSync() {
+  clearTimeout(sync?.timer);
+  sync = null;
+  if (device?.gatt.connected) state(`Connected to ${device.name || 'collar'}, up to date`);
+}
+
+function onLog(v) {
+  if (v.byteLength !== 16) return;
+  const seq = v.getUint32(0, true), t = v.getUint32(4, true), boot = v.getUint16(8, true);
+  const raw = v.getUint8(10), replayed = !!(raw & 0x80);
+  if (replayed && sync) {
+    if (sync.first && seq < sync.from) { store.epoch++; store.next = 0; } // collar flash was reset: a new numbering
+    sync.first = false;
+  }
+  const r = { e: store.epoch, seq, t, boot, ty: raw & 0x7f, a: v.getUint8(11), b: v.getInt16(12, true), c: v.getInt16(14, true) };
+  r.k = seq === UNSTORED ? `x${Date.now()}${Math.random()}` : `${r.e}:${seq}`;
+  recs.set(r.k, r);
+  if (seq !== UNSTORED) {
+    if (replayed && sync) {
+      store.next = Math.max(store.next, seq + 1);
+      clearTimeout(sync.timer);
+      if (++sync.got >= 8) requestSync(store.next); else sync.timer = setTimeout(endSync, 1500);
+    } else if (seq === store.next) store.next++;
+    else if (seq > store.next && !sync) requestSync(store.next); // missed some live ones
+  }
+  scheduleRender();
+}
+
 function onStatus(v) {
-  const s = decodeStatus(v);
-  if (!s) return;
-  const p = last || {};
-  const out = [];
-  if (s.worn !== p.worn) out.push(s.worn ? 'collar put on' : 'collar not worn');
-  if (s.mode !== p.mode) out.push(`activity: ${MODE[s.mode] ?? s.mode}`);
-  if (s.charge !== p.charge) out.push(CHARGE[s.charge] ?? `charge ${s.charge}`);
-  if (s.battery !== p.battery) out.push(`battery ${s.battery ?? '?'}%`);
-  if (s.vitals !== p.vitals) out.push(s.vitals ? 'sleep vitals capture started' : 'sleep vitals capture ended');
-  if (s.mic !== p.mic) out.push(s.mic ? 'microphone on' : 'microphone off');
-  if (s.hot !== p.hot) out.push(s.hot ? 'heat/cold zone high' : 'heat/cold zone back to normal');
-  if (s.alertOpen !== p.alertOpen && last) out.push(s.alertOpen ? 'alert open' : 'alerts cleared');
-  last = s;
-  $('now').textContent = `${s.worn ? 'Worn' : 'Not worn'} · ${MODE[s.mode] ?? s.mode} · ${CHARGE[s.charge] ?? ''} · battery ${s.battery ?? '?'}%`;
-  if (out.length) log(out.join(', '));
-}
-function onAlert(v) {
   if (v.byteLength !== 8 || v.getUint8(0) !== 1) return;
-  const kind = v.getUint8(2), zone = v.getUint8(3), up = v.getUint32(4, true);
-  const key = `${kind}:${up}`;
-  if (alertsSeen.has(key)) return; // the collar resends open alerts on each subscribe
-  alertsSeen.add(key);
-  log(`ALERT ${KIND[kind] ?? kind}${v.getUint8(1) === 1 ? ' (' + (ZONE[zone] ?? zone) + ')' : ''}, ${up} s after collar boot`, 'alert');
+  const b = v.getUint8(5);
+  $('now').textContent = `${v.getUint8(1) ? 'Worn' : 'Not worn'} · mode ${MODE[v.getUint8(3)] ?? '?'} · ${CHARGE[v.getUint8(2)] ?? ''} · battery ${b === 255 ? '?' : b}%`;
 }
-function onVert(v) {
-  if (v.byteLength !== 12) return;
-  const t = v.getUint32(0, true), type = v.getUint8(4), dh = v.getInt16(6, true), dur = v.getUint16(8, true) / 10;
-  const key = `${t}:${type}`;
-  if (vertSeen.has(key)) return;
-  vertSeen.add(key);
-  log(`${VTYPE[type] ?? 'vertical event ' + type}${dh ? `, ${dh > 0 ? '+' : ''}${dh} cm` : ''}${dur ? `, ${dur} s` : ''}`);
+
+function cmd(op, n) {
+  const x = new Uint8Array(5);
+  x[0] = op;
+  new DataView(x.buffer).setUint32(1, n >>> 0, true);
+  return x;
+}
+let queue = Promise.resolve(); // Web Bluetooth: one GATT operation at a time
+function send(bytes) {
+  const next = queue.then(() => command.writeValueWithResponse(bytes));
+  queue = next.catch(() => {});
+  return next;
 }
 
 async function open() {
   state('Connecting… (first time: collar on its charger, accept the pairing question)');
   const server = await device.gatt.connect();
   const svc = await server.getPrimaryService(SERVICE);
+  command = await svc.getCharacteristic(COMMAND);
   const status = await svc.getCharacteristic(STATUS);
-  const alert = await svc.getCharacteristic(ALERT);
-  // Assigned, not added: a reconnect must not stack listeners. Set before notifications start (resend follows at once).
+  let log;
+  try { log = await svc.getCharacteristic(LOG); }
+  catch { state('This collar firmware has no activity log: flash the new firmware'); return; }
   status.oncharacteristicvaluechanged = e => onStatus(e.target.value);
-  alert.oncharacteristicvaluechanged = e => onAlert(e.target.value);
+  log.oncharacteristicvaluechanged = e => onLog(e.target.value);
+  await log.startNotifications();
   await status.startNotifications();
-  await alert.startNotifications();
-  try {
-    const vert = await svc.getCharacteristic(VERT);
-    vert.oncharacteristicvaluechanged = e => onVert(e.target.value);
-    await vert.startNotifications();
-  } catch (e) { log('vertical events not available: ' + e.message, 'sys'); }
   onStatus(await status.readValue());
-  state(`Connected to ${device.name || 'collar'}`);
-  log('connected', 'sys');
+  await send(cmd(7, Math.floor(Date.now() / 1000))); // the phone's clock: events get real times
+  state('Connected, fetching what the collar stored…');
+  requestSync(store.next);
 }
 
-let retrying = false; // one retry loop at a time
+let retrying = false;
 async function reconnect() {
   if (retrying) return;
   retrying = true;
@@ -138,15 +222,16 @@ $('connect').onclick = async () => {
   }
   try {
     device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
-    device.ongattserverdisconnected = () => { last = null; state('Disconnected, reconnecting…'); log('disconnected', 'sys'); reconnect(); };
-    navigator.wakeLock?.request('screen').catch(() => {}); // the link drops when the phone sleeps
+    device.ongattserverdisconnected = () => { endSync(); state('Disconnected, reconnecting… (the collar keeps logging)'); reconnect(); };
+    navigator.wakeLock?.request('screen').catch(() => {});
     await open();
   } catch (e) {
     state('Not connected: ' + e.message);
     if (device) reconnect();
   }
 };
-$('clear').onclick = () => { if (confirm('Clear the whole log?')) { rows = []; localStorage.removeItem(KEY); render(); } };
+// Clears the phone's copy only; the next sync fetches what the collar still holds.
+$('clear').onclick = () => { if (confirm('Clear the log on this phone?')) { recs.clear(); store.next = 0; save(); render(); } };
 render();
 </script>
 </body>
