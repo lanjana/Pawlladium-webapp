@@ -20,7 +20,25 @@
   time { font-variant-numeric: tabular-nums; opacity: .6; white-space: nowrap; min-width: 8.5em; }
   li.alert { color: #d93025; font-weight: 600; }
   li.sys { opacity: .55; }
-  #more { padding: 10px 12px; opacity: .6; font-size: 13px; }
+  .more { padding: 10px 12px; opacity: .6; font-size: 13px; }
+  h2 { font-size: 15px; margin: 0; padding: 10px 12px 4px; }
+  #tabs { display: flex; gap: 4px; margin-top: 8px; overflow-x: auto; }
+  #tabs button { flex: 1; padding: 6px 8px; }
+  #tabs button[aria-pressed="true"] { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+  /* Wide: every column visible side by side, each scrolling on its own. */
+  @media (min-width: 900px) {
+    body { height: 100dvh; display: flex; flex-direction: column; }
+    header { position: static; }
+    #tabs { display: none; }
+    main { flex: 1; min-height: 0; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+    main section { overflow-y: auto; border-left: 1px solid var(--line); }
+    main section:first-child { border-left: 0; }
+    li { flex-direction: column; gap: 0; }
+  }
+  /* Narrow: one column at a time, picked with the tabs. */
+  @media (max-width: 899px) {
+    main section:not(.on), main h2 { display: none; }
+  }
 </style>
 </head>
 <body>
@@ -31,9 +49,21 @@
   <div id="latest"></div>
   <button id="connect">Connect</button>
   <button id="clear">Clear log</button>
+  <nav id="tabs">
+    <button data-col="mic" aria-pressed="true">Mic</button>
+    <button data-col="imu">IMU</button>
+    <button data-col="alerts">Alerts</button>
+    <button data-col="battery">Battery</button>
+    <button data-col="other">Other</button>
+  </nav>
 </header>
-<ol id="log"></ol>
-<div id="more"></div>
+<main>
+  <section id="mic" class="on"><h2>Mic</h2><ol></ol><div class="more"></div></section>
+  <section id="imu"><h2>IMU</h2><ol></ol><div class="more"></div></section>
+  <section id="alerts"><h2>Alerts</h2><ol></ol><div class="more"></div></section>
+  <section id="battery"><h2>Battery</h2><ol></ol><div class="more"></div></section>
+  <section id="other"><h2>Other</h2><ol></ol><div class="more"></div></section>
+</main>
 <script>
 const uuid = n => `67b037c${n}-0b5d-454d-88a3-aba09cdba8da`;
 const SERVICE = uuid(0), COMMAND = uuid(1), STATUS = uuid(2), LOG = uuid(6);
@@ -115,13 +145,21 @@ function when(r, an) {
 }
 const sorted = () => [...recs.values()].sort((x, y) => x.e - y.e || x.boot - y.boot || x.t - y.t || x.seq - y.seq);
 
+// Record types per column; any type not listed goes to "other".
+const COLS = { mic: [8, 16], imu: [3, 4, 7, 11, 13, 15], alerts: [14], battery: [5, 6] };
+const colOf = ty => Object.keys(COLS).find(k => COLS[k].includes(ty)) || 'other';
+
 function render() {
-  const an = anchors(), all = sorted(), shown = all.slice(-SHOW).reverse();
-  $('log').innerHTML = shown.map(r => {
-    const [m, c] = text(r), w = when(r, an);
-    return `<li class="${c || ''}"><time>${w.label}</time><span>${m}</span></li>`;
-  }).join('');
-  $('more').textContent = all.length > SHOW ? `Showing the newest ${SHOW} of ${all.length} events.` : '';
+  const an = anchors(), all = sorted(), groups = { mic: [], imu: [], alerts: [], battery: [], other: [] };
+  for (const r of all) groups[colOf(r.ty)].push(r);
+  for (const [id, list] of Object.entries(groups)) {
+    const sec = $(id);
+    sec.querySelector('ol').innerHTML = list.slice(-SHOW).reverse().map(r => {
+      const [m, c] = text(r), w = when(r, an);
+      return `<li class="${c || ''}"><time>${w.label}</time><span>${m}</span></li>`;
+    }).join('');
+    sec.querySelector('.more').textContent = list.length > SHOW ? `Showing the newest ${SHOW} of ${list.length} events.` : list.length ? '' : 'Nothing yet.';
+  }
   const lastOf = ty => all.findLast(r => r.ty === ty);
   const act = lastOf(7), snd = lastOf(8), vit = lastOf(9);
   $('latest').textContent = [act && `Activity: ${ACT[act.a]} (${when(act, an).label})`, snd && `Sound: ${SOUND[snd.a]} (${when(snd, an).label})`,
@@ -232,6 +270,10 @@ $('connect').onclick = async () => {
 };
 // Clears the phone's copy only; the next sync fetches what the collar still holds.
 $('clear').onclick = () => { if (confirm('Clear the log on this phone?')) { recs.clear(); store.next = 0; save(); render(); } };
+for (const btn of document.querySelectorAll('#tabs button')) btn.onclick = () => {
+  for (const b of document.querySelectorAll('#tabs button')) b.setAttribute('aria-pressed', b === btn);
+  for (const s of document.querySelectorAll('main section')) s.classList.toggle('on', s.id === btn.dataset.col);
+};
 render();
 </script>
 </body>
