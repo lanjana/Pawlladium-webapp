@@ -26,7 +26,7 @@
   #tabs button { flex: 1; padding: 6px 8px; }
   #tabs button[aria-pressed="true"] { background: #1a73e8; color: #fff; border-color: #1a73e8; }
   /* Wide: every column visible side by side, each scrolling on its own. */
-  @media (min-width: 900px) {
+  @media (min-width: 1200px) {
     body { height: 100dvh; display: flex; flex-direction: column; }
     header { position: static; }
     #tabs { display: none; }
@@ -36,7 +36,7 @@
     li { flex-direction: column; gap: 0; }
   }
   /* Narrow: one column at a time, picked with the tabs. */
-  @media (max-width: 899px) {
+  @media (max-width: 1199px) {
     main section:not(.on), main h2 { display: none; }
   }
 </style>
@@ -52,6 +52,9 @@
   <nav id="tabs">
     <button data-col="mic" aria-pressed="true">Mic</button>
     <button data-col="imu">IMU</button>
+    <button data-col="height">Height</button>
+    <button data-col="pressure">Pressure</button>
+    <button data-col="climate">Temp &amp; humidity</button>
     <button data-col="alerts">Alerts</button>
     <button data-col="battery">Battery</button>
     <button data-col="other">Other</button>
@@ -60,13 +63,16 @@
 <main>
   <section id="mic" class="on"><h2>Mic</h2><ol></ol><div class="more"></div></section>
   <section id="imu"><h2>IMU</h2><ol></ol><div class="more"></div></section>
+  <section id="height"><h2>Height</h2><ol></ol><div class="more"></div></section>
+  <section id="pressure"><h2>Pressure</h2><ol></ol><div class="more"></div></section>
+  <section id="climate"><h2>Temp &amp; humidity</h2><ol></ol><div class="more"></div></section>
   <section id="alerts"><h2>Alerts</h2><ol></ol><div class="more"></div></section>
   <section id="battery"><h2>Battery</h2><ol></ol><div class="more"></div></section>
   <section id="other"><h2>Other</h2><ol></ol><div class="more"></div></section>
 </main>
 <script>
 const uuid = n => `67b037c${n}-0b5d-454d-88a3-aba09cdba8da`;
-const SERVICE = uuid(0), COMMAND = uuid(1), STATUS = uuid(2), LOG = uuid(6);
+const SERVICE = uuid(0), COMMAND = uuid(1), STATUS = uuid(2), PRESS = uuid(5), LOG = uuid(6);
 const SHOW = 500, KEEP = 20000, UNSTORED = 0xFFFFFFFF;
 
 const CHARGE = { 0: 'on battery', 1: 'charging', 2: 'charged (full)', 3: 'on charger, not charging', 255: 'charger unknown' };
@@ -146,11 +152,11 @@ function when(r, an) {
 const sorted = () => [...recs.values()].sort((x, y) => x.e - y.e || x.boot - y.boot || x.t - y.t || x.seq - y.seq);
 
 // Record types per column; any type not listed goes to "other".
-const COLS = { mic: [8, 16], imu: [3, 4, 7, 11, 13, 15], alerts: [14], battery: [5, 6] };
+const COLS = { mic: [8, 16], imu: [3, 4, 7, 11, 13], height: [15], climate: [12], alerts: [14], battery: [5, 6] };
 const colOf = ty => Object.keys(COLS).find(k => COLS[k].includes(ty)) || 'other';
 
 function render() {
-  const an = anchors(), all = sorted(), groups = { mic: [], imu: [], alerts: [], battery: [], other: [] };
+  const an = anchors(), all = sorted(), groups = { mic: [], imu: [], height: [], climate: [], alerts: [], battery: [], other: [] };
   for (const r of all) groups[colOf(r.ty)].push(r);
   for (const [id, list] of Object.entries(groups)) {
     const sec = $(id);
@@ -203,6 +209,34 @@ function onLog(v) {
   scheduleRender();
 }
 
+// ---- pressure trace (ble_interface.md 6b): 1 Hz segments while walking, riding or around a height event ----
+// shortcut: live segments only, kept in memory; add SyncTrace replay if missed segments matter.
+const traces = new Map(); // t_start_s -> row html; the doc says de-duplicate on t_start_s
+let pBase = null;         // first pressure seen this page load, Pa
+const alt = pa => 44330 * (1 - (pa / 101325) ** 0.1903); // standard-atmosphere height, m
+const signed = (x, d = 1) => (x >= 0 ? '+' : '') + x.toFixed(d);
+function onTrace(v) {
+  if (v.byteLength < 10) return;
+  const t = v.getUint32(0, true), n = v.getUint16(4, true), p0 = v.getUint32(6, true);
+  let p = 2 * p0, lo = p, hi = p, i = 10, k = 0; // half-Pa units
+  for (; k < n && i < v.byteLength; k++) {
+    let d = v.getInt8(i++);
+    if (d === -128) { d = v.getInt16(i, true); i += 2; } // 0x80 escape: int16 delta follows
+    p += d; lo = Math.min(lo, p); hi = Math.max(hi, p);
+  }
+  pBase ??= p0;
+  const hpa = x => (x / 200).toFixed(2), cut = k < n ? ' (cut short: phone link MTU too small)' : '';
+  traces.set(t, `<li><time>${new Date().toLocaleTimeString()}</time><span>${hpa(p)} hPa over ${k} s` +
+    ` (${hpa(lo)}–${hpa(hi)}), height ${signed(alt(p / 2) - alt(p0))} m, ${signed(alt(p / 2) - alt(pBase))} m since first trace${cut}</span></li>`);
+  if (traces.size > SHOW) traces.delete(traces.keys().next().value);
+  renderTraces();
+}
+function renderTraces() {
+  const sec = $('pressure');
+  sec.querySelector('ol').innerHTML = [...traces.values()].reverse().join('');
+  sec.querySelector('.more').textContent = traces.size ? '' : 'Nothing yet. The collar sends pressure while the dog walks, rides or changes height.';
+}
+
 function onStatus(v) {
   if (v.byteLength !== 8 || v.getUint8(0) !== 1) return;
   const b = v.getUint8(5);
@@ -234,6 +268,11 @@ async function open() {
   status.oncharacteristicvaluechanged = e => onStatus(e.target.value);
   log.oncharacteristicvaluechanged = e => onLog(e.target.value);
   await log.startNotifications();
+  try {
+    const press = await svc.getCharacteristic(PRESS);
+    press.oncharacteristicvaluechanged = e => onTrace(e.target.value);
+    await press.startNotifications();
+  } catch { /* older firmware: no pressure trace */ }
   await status.startNotifications();
   onStatus(await status.readValue());
   await send(cmd(7, Math.floor(Date.now() / 1000))); // the phone's clock: events get real times
@@ -275,6 +314,7 @@ for (const btn of document.querySelectorAll('#tabs button')) btn.onclick = () =>
   for (const s of document.querySelectorAll('main section')) s.classList.toggle('on', s.id === btn.dataset.col);
 };
 render();
+renderTraces();
 </script>
 </body>
 </html>
